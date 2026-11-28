@@ -11,12 +11,13 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"mime/multipart"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -24,7 +25,11 @@ import (
 
 const maxUpload = 25 << 20
 
-var safeName = regexp.MustCompile(`^[a-z][a-z0-9_]{2,39}$`)
+var (
+	safeName       = regexp.MustCompile(`^[a-z][a-z0-9_]{2,39}$`)
+	safeStoredName = regexp.MustCompile(`^[A-Za-z0-9_-]{24}(?:\.[A-Za-z0-9]{1,10})?$`)
+	safeExtension  = regexp.MustCompile(`^\.[A-Za-z0-9]{1,10}$`)
+)
 
 type server struct {
 	token   string
@@ -54,11 +59,13 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	defer db.Close()
 	db.SetMaxOpenConns(5)
 	db.SetConnMaxLifetime(5 * time.Minute)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := db.PingContext(ctx); err != nil {
+	err = db.PingContext(ctx)
+	cancel()
+	if err != nil {
 		log.Fatalf("database connection failed: %v", err)
 	}
 
@@ -74,13 +81,26 @@ func main() {
 		Addr:              ":8080",
 		Handler:           securityHeaders(mux),
 		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       30 * time.Second,
+		ReadTimeout:       35 * time.Second,
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
+	shutdownCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-shutdownCtx.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := httpServer.Shutdown(ctx); err != nil {
+			log.Printf("graceful shutdown failed: %v", err)
+		}
+	}()
+
 	log.Printf("NusaPanel API listening on %s", httpServer.Addr)
-	log.Fatal(httpServer.ListenAndServe())
+	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
 }
 
 func securityHeaders(next http.Handler) http.Handler {
@@ -94,8 +114,9 @@ func securityHeaders(next http.Handler) http.Handler {
 
 func (s *server) authorized(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		provided := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if provided == r.Header.Get("Authorization") || subtle.ConstantTimeCompare([]byte(provided), []byte(s.token)) != 1 {
+		header := r.Header.Get("Authorization")
+		const prefix = "Bearer "
+		if !strings.HasPrefix(header, prefix) || subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(header, prefix)), []byte(s.token)) != 1 {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
 		}
@@ -121,11 +142,11 @@ func (s *server) listFiles(w http.ResponseWriter, r *http.Request) {
 	}
 	files := make([]fileInfo, 0, len(entries))
 	for _, entry := range entries {
-		if entry.IsDir() {
+		if entry.IsDir() || !safeStoredName.MatchString(entry.Name()) {
 			continue
 		}
 		info, err := entry.Info()
-		if err == nil {
+		if err == nil && info.Mode().IsRegular() {
 			files = append(files, fileInfo{Name: entry.Name(), Size: info.Size()})
 		}
 	}
@@ -138,7 +159,9 @@ func (s *server) uploadFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid upload or request exceeds the 25 MiB limit")
 		return
 	}
-	defer r.MultipartForm.RemoveAll()
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
 	file, header, err := r.FormFile("file")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "multipart field 'file' is required")
@@ -149,18 +172,13 @@ func (s *server) uploadFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusRequestEntityTooLarge, "file exceeds the 25 MiB limit")
 		return
 	}
-	original := filepath.Base(strings.ReplaceAll(header.Filename, "\\", "/"))
-	if original == "." || original == "" || strings.ContainsRune(original, 0) {
-		writeError(w, http.StatusBadRequest, "invalid filename")
-		return
-	}
 	id, err := randomString(18)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not generate stored filename")
 		return
 	}
-	ext := filepath.Ext(original)
-	if len(ext) > 16 || strings.ContainsAny(ext, `/\\`) {
+	ext := filepath.Ext(header.Filename)
+	if !safeExtension.MatchString(ext) {
 		ext = ""
 	}
 	stored := id + strings.ToLower(ext)
@@ -177,12 +195,12 @@ func (s *server) uploadFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusRequestEntityTooLarge, "file could not be stored or exceeds the 25 MiB limit")
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"name": stored, "originalName": original, "size": written})
+	writeJSON(w, http.StatusCreated, map[string]any{"name": stored, "size": written})
 }
 
 func (s *server) downloadFile(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if name == "" || filepath.Base(name) != name || strings.ContainsAny(name, `/\\`) {
+	if !safeStoredName.MatchString(name) {
 		writeError(w, http.StatusBadRequest, "invalid filename")
 		return
 	}
@@ -212,6 +230,10 @@ func (s *server) createDatabase(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "expected JSON with a database name")
 		return
 	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		writeError(w, http.StatusBadRequest, "request must contain one JSON object")
+		return
+	}
 	if !safeName.MatchString(input.Name) {
 		writeError(w, http.StatusBadRequest, "name must be 3–40 lowercase letters, digits, or underscores and start with a letter")
 		return
@@ -224,13 +246,18 @@ func (s *server) createDatabase(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	if _, err := s.db.ExecContext(ctx, `CREATE ROLE `+quoteIdentifier(role)+` LOGIN PASSWORD $1`, password); err != nil {
+	// PostgreSQL does not allow bind parameters in CREATE ROLE utility statements.
+	// The password is generated by crypto/rand and escaped as a SQL literal.
+	roleSQL := `CREATE ROLE ` + quoteIdentifier(role) + ` LOGIN PASSWORD ` + quoteLiteral(password)
+	if _, err := s.db.ExecContext(ctx, roleSQL); err != nil {
 		log.Printf("create database role failed: %v", err)
 		writeError(w, http.StatusConflict, "could not create database role; the name may already be in use")
 		return
 	}
 	if _, err := s.db.ExecContext(ctx, `CREATE DATABASE `+quoteIdentifier(input.Name)+` OWNER `+quoteIdentifier(role)); err != nil {
-		_, _ = s.db.ExecContext(context.Background(), `DROP ROLE `+quoteIdentifier(role))
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _ = s.db.ExecContext(cleanupCtx, `DROP ROLE `+quoteIdentifier(role))
+		cleanupCancel()
 		log.Printf("create database failed: %v", err)
 		writeError(w, http.StatusConflict, "could not create database; the name may already be in use")
 		return
@@ -239,6 +266,7 @@ func (s *server) createDatabase(w http.ResponseWriter, r *http.Request) {
 }
 
 func quoteIdentifier(value string) string { return `"` + strings.ReplaceAll(value, `"`, `""`) + `"` }
+func quoteLiteral(value string) string    { return `'` + strings.ReplaceAll(value, `'`, `''`) + `'` }
 
 func randomString(size int) (string, error) {
 	b := make([]byte, size)
@@ -257,5 +285,3 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(body)
 }
-
-var _ multipart.File

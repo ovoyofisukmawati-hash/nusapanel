@@ -42,8 +42,9 @@ services:
   web:
     build:
       context: ./frontend
+      dockerfile: Dockerfile
     ports:
-      - "${NUSAPANEL_PORT:-8080}:80"
+      - "${NUSAPANEL_BIND:-127.0.0.1}:${NUSAPANEL_PORT:-8080}:80"
     depends_on:
       - api
     restart: unless-stopped
