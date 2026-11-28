@@ -1,0 +1,53 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: nusapanel
+      POSTGRES_USER: nusapanel_admin
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nusapanel_admin -d nusapanel"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  upload-permissions:
+    image: busybox:1.36
+    user: "0:0"
+    command: ["sh", "-c", "chown -R 10001:10001 /data && chmod 700 /data"]
+    volumes:
+      - uploads_data:/data
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      NUSAPANEL_API_TOKEN: ${NUSAPANEL_API_TOKEN:?Set NUSAPANEL_API_TOKEN in .env}
+      DATABASE_URL: postgres://nusapanel_admin:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/nusapanel?sslmode=disable
+      UPLOAD_DIR: /data/uploads
+    volumes:
+      - uploads_data:/data/uploads
+    depends_on:
+      db:
+        condition: service_healthy
+      upload-permissions:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ./frontend
+    ports:
+      - "${NUSAPANEL_PORT:-8080}:80"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  uploads_data:
