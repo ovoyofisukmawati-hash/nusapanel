@@ -4,56 +4,45 @@ Panel kontrol hosting web berbasis GUI untuk mengelola server Linux.
 
 ## Status implementasi
 
-Repo adalah fondasi aplikasi, **bukan panel hosting produksi penuh**. Tersedia UI React, API Go, unggah/unduh privat (25 MiB), dan pembuatan database/role PostgreSQL. API kini mendukung dua tingkat API key opsional: admin dan viewer. Lihat [cakupan produk](docs/PRODUCT_SCOPE.md), [model keamanan](docs/SECURITY.md), dan batas RBAC di bawah.
+Fondasi aplikasi menyediakan UI React, API Go, unggah/unduh privat (25 MiB), dan pembuatan database/role PostgreSQL. Tahap ini menambahkan login pengguna berbasis email/kata sandi, sesi server-side dengan cookie HttpOnly, dan peran admin/viewer dasar. Ini **bukan autentikasi produksi atau panel hosting siap produksi**: belum ada MFA, alur reset/undangan pengguna, manajemen akun UI, tenant isolation, rate limiting, audit log, atau review keamanan.
 
-Belum tersedia pengelolaan domain, Nginx pada host, DNS, TLS/ACME, PHP-FPM, host Linux, agen, akun individual/session/MFA, multi-tenant, audit log, backup, atau MariaDB. Target dalam dokumen cakupan bukan klaim fitur yang sudah berfungsi.
+Belum tersedia pengelolaan domain/Nginx host, DNS, TLS/ACME, PHP-FPM, agen host, atau MariaDB. Rencana ada di `docs/PRODUCT_SCOPE.md`; target dokumentasi bukan fitur yang sudah berfungsi.
 
-## Jalankan scaffold dengan Docker Compose
+## Menjalankan lokal dengan Docker Compose
 
-Prasyarat: Docker dan Docker Compose v2.
+1. Salin `.env.example` menjadi `.env`.
+2. Tetapkan nilai acak untuk `POSTGRES_PASSWORD` dan kata sandi admin awal (minimal 14 karakter). Contoh token: `openssl rand -hex 32`.
+3. Set `NUSAPANEL_BOOTSTRAP_ADMIN_EMAIL` dan `NUSAPANEL_BOOTSTRAP_ADMIN_PASSWORD` di `.env`.
+4. Jalankan `docker compose up --build`.
+5. Untuk penggunaan lokal HTTP saja, set `NUSAPANEL_COOKIE_SECURE=false`; gunakan nilai `true` (default Compose) di belakang HTTPS. Jangan expose port panel langsung ke internet.
 
-```sh
-cp .env.example .env
-openssl rand -hex 32
-# Ganti NUSAPANEL_API_TOKEN dan POSTGRES_PASSWORD di .env dengan nilai acak kuat.
-# Opsional: buat token lain untuk NUSAPANEL_VIEWER_TOKEN; jangan gunakan token admin.
-docker compose up --build
-```
+Buka http://127.0.0.1:8080 jika menggunakan konfigurasi lokal HTTP. Untuk akses jarak jauh, wajib reverse proxy HTTPS dan firewall. Jangan commit `.env` atau membagikan secret.
 
-Buka http://127.0.0.1:8080 dan masukkan token admin. Port default hanya di-bind ke loopback. Untuk akses jarak jauh, gunakan reverse proxy TLS terkelola; jangan expose langsung ke internet. Jangan commit `.env` atau membagikan token/password.
+Bootstrap membuat akun admin hanya jika email belum ada. Mengubah environment password **tidak** mereset akun yang sudah tersimpan. Implementasi saat ini belum mempunyai prosedur aman reset password; gunakan hanya pada environment development/staging dan rencanakan mekanisme pemulihan sebelum produksi.
 
-## API key roles (scaffold, bukan autentikasi pengguna)
+## Autentikasi dan batas peran
 
-- `NUSAPANEL_API_TOKEN` wajib, minimal 32 karakter: admin, dapat mengakses semua endpoint.
-- `NUSAPANEL_VIEWER_TOKEN` opsional, minimal 32 karakter dan berbeda dari token admin: hanya dapat memeriksa `GET /api/me` dan melihat nama/ukuran di `GET /api/files`.
-- Unggah, unduh, dan pembuatan database memerlukan admin.
-- `GET /api/health` tidak memerlukan token.
+Login menyimpan hash bcrypt kata sandi, membuat session acak dengan hash token di PostgreSQL, dan mengirim cookie `HttpOnly`, `SameSite=Strict`, berumur 8 jam. Mutasi lewat session perlu token CSRF yang dikirim pada header `X-CSRF-Token`. Cookie `Secure` aktif secara default (Compose); matikan hanya untuk localhost HTTP.
 
-Keduanya adalah bearer secrets bersama, tidak ada user individual, tenant isolation, expiry, revocation per-user, login, MFA, audit actor, atau RBAC berbasis resource. Perlakukan token admin sebagai kredensial berhak tinggi. Rotasi dilakukan dengan mengganti environment secret dan restart service. Jangan gunakan fitur ini untuk panel publik atau menyebutnya production-ready.
+`NUSAPANEL_API_TOKEN` opsional untuk kompatibilitas admin API key dan minimal 32 karakter jika digunakan. `NUSAPANEL_VIEWER_TOKEN` opsional key bersama read-only. API key tidak memakai sesi/csrf dan tidak memiliki identitas individual; jangan gunakan sebagai pengganti akun.
 
-## Pengembangan lokal
+- Admin: semua operasi scaffold yang ada.
+- Viewer: `GET /api/me` dan daftar file; tidak dapat unggah, unduh, atau membuat database.
+- Semua user melihat resource global yang sama. Tenant/resource isolation belum dibuat.
 
-Backend membutuhkan Go 1.22+ dan PostgreSQL. Atur `NUSAPANEL_API_TOKEN`, `DATABASE_URL`, dan `UPLOAD_DIR`, lalu jalankan `go run ./backend` dari root. Tes backend: `go test ./...`.
+Belum ada rate limit login, MFA, email verification, password reset, session listing/revocation UI, invitation, atau provisioning user kedua. Karena itu batasi akses dan jangan anggap aman untuk layanan publik.
 
-Frontend membutuhkan Node.js: `cd frontend && npm install && npm run dev`; Vite dev server perlu proxy `/api` ke API Go jika dijalankan pada port terpisah.
+## API utama
 
-## Endpoint
-
-Endpoint `/api/*` selain `/api/health` menggunakan header `Authorization: Bearer <token>`.
-
+- `POST /api/auth/login` — JSON `{"email":"admin@example.com","password":"..."}`; mengembalikan role dan CSRF token serta memasang cookie.
+- `POST /api/auth/logout` — invalidasi sesi; memerlukan CSRF token.
+- `GET /api/me` — role sesi/key saat ini.
 - `GET /api/health` — pemeriksaan kesehatan.
-- `GET /api/me` — mengembalikan role key saat ini.
-- `GET /api/files` — daftar file tersimpan; viewer/admin.
-- `POST /api/files` — multipart field `file`; admin.
-- `GET /api/files/{storedName}` — unduh attachment; admin.
-- `POST /api/databases` — JSON `{"name":"site_db"}`; admin.
+- `GET /api/files`, `POST /api/files`, `GET /api/files/{storedName}` — file privat.
+- `POST /api/databases` — buat PostgreSQL database dan role.
 
-API database hanya mendukung PostgreSQL. Role baru mempunyai database terkait, tetapi manajemen tenant dan kuota belum ada.
+Tes backend: `go test ./...`. Backend membutuhkan Go 1.22+ dan PostgreSQL.
 
-## Sebelum rilis produksi
+## Keamanan sebelum produksi
 
-Dibutuhkan identitas pengguna, MFA, sesi yang dapat dicabut, RBAC per tenant, rate limit dan audit, CSRF/CORS policy, HTTPS, backup/restore teruji, kuota upload, observability, review keamanan, dan agen host dengan operasi allowlist. Tidak boleh ada shell bebas dari browser.
-
-## Lisensi
-
-Belum ditentukan.
+Tambahkan MFA, rate limiting/brute-force protection, alur reset dan rotasi sesi, pengelolaan user/RBAC per tenant, audit append-only, backup dan restore drill, kuota upload, observability, review keamanan independen, hardening host, dan agen operasi allowlist. Tidak boleh ada shell bebas dari browser. Jangan klaim siap produksi sebelum seluruh kontrol diuji.

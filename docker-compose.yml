@@ -27,7 +27,11 @@ services:
       context: .
       dockerfile: Dockerfile
     environment:
-      NUSAPANEL_API_TOKEN: ${NUSAPANEL_API_TOKEN:?Set NUSAPANEL_API_TOKEN in .env}
+      NUSAPANEL_API_TOKEN: ${NUSAPANEL_API_TOKEN:-}
+      NUSAPANEL_VIEWER_TOKEN: ${NUSAPANEL_VIEWER_TOKEN:-}
+      NUSAPANEL_BOOTSTRAP_ADMIN_EMAIL: ${NUSAPANEL_BOOTSTRAP_ADMIN_EMAIL:?Set bootstrap admin email in .env}
+      NUSAPANEL_BOOTSTRAP_ADMIN_PASSWORD: ${NUSAPANEL_BOOTSTRAP_ADMIN_PASSWORD:?Set bootstrap admin password in .env}
+      NUSAPANEL_COOKIE_SECURE: ${NUSAPANEL_COOKIE_SECURE:-true}
       DATABASE_URL: postgres://nusapanel_admin:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/nusapanel?sslmode=disable
       UPLOAD_DIR: /data/uploads
     volumes:
